@@ -1,5 +1,8 @@
 # stressdeck
 
+[![Release](https://img.shields.io/github/v/release/Yeslo-qt/stressdeck-public?style=flat-square&label=release)](https://github.com/Yeslo-qt/stressdeck-public/releases/latest)
+[![Packages](https://img.shields.io/badge/packages-not%20published-lightgrey?style=flat-square)](https://github.com/Yeslo-qt/stressdeck-public/packages)
+
 `stressdeck` — консольная TUI-утилита на Rust: создаёт управляемую нагрузку на CPU, RAM и
 локальный HTTP-сервис, одновременно измеряет реакцию выбранного процесса и сохраняет
 JSON-отчёты. Встроенные бенчмарки измеряют скорость команды, CPU и диска.
@@ -48,6 +51,16 @@ cargo run --example test_server -- 8080
 ```
 
 Сервер слушает только `127.0.0.1` и отвечает `200 OK` на любой запрос.
+
+## Релизы и пакеты
+
+- **[Releases](https://github.com/Yeslo-qt/stressdeck-public/releases)** — готовые сборки.
+  В релизе [`v0.1.0`](https://github.com/Yeslo-qt/stressdeck-public/releases/tag/v0.1.0)
+  опубликован Windows-бинарник `stressdeck.exe` (x86_64-pc-windows-msvc, сборка
+  `cargo build --release`). Для Linux соберите проект из исходников.
+- **[Packages](https://github.com/Yeslo-qt/stressdeck-public/packages)** — пакеты GitHub
+  Packages пока не публикуются: проект распространяется как приложение через Releases,
+  а не как библиотека или контейнер.
 
 ## Управление
 
