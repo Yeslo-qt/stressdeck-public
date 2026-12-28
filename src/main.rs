@@ -1,19 +1,13 @@
-mod bench;
-mod config;
-mod load;
-mod monitor;
-mod report;
-mod runner;
 mod ui;
 
 use std::sync::mpsc::{self, TryRecvError};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyEventKind};
+use stressdeck::config::Config;
+use stressdeck::monitor::ProcessMonitor;
+use stressdeck::runner::{self, RunnerCommand, RunnerEvent};
 
-use crate::config::Config;
-use crate::monitor::ProcessMonitor;
-use crate::runner::{RunnerCommand, RunnerEvent};
 use crate::ui::app::{App, UiAction};
 use crate::ui::render;
 use crate::ui::terminal::{TerminalSession, install_panic_hook};

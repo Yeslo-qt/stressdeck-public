@@ -4,26 +4,14 @@ use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
-
-use crate::bench::command::{CommandBenchParams, MAX_COMMAND_LEN, parse_command_line};
-use crate::config::{
-    DEFAULT_BENCH_TIMEOUT_TEXT, DEFAULT_CONCURRENCY_TEXT, DEFAULT_DURATION_TEXT, DEFAULT_RAM_TEXT,
-    DEFAULT_RPS_TEXT, DEFAULT_RUNS_TEXT, DEFAULT_TIMEOUT_TEXT, parse_bench_timeout,
-    parse_concurrency, parse_cpu_percent, parse_duration, parse_ram_bytes, parse_rps, parse_runs,
-    parse_timeout,
+use stressdeck::controller::{BenchField, Controller, ParamField};
+use stressdeck::load::LoadStats;
+use stressdeck::monitor::{ProcessInfo, ProcessKey, TreeSnapshot};
+use stressdeck::report::ReportStatus;
+use stressdeck::runner::{
+    BenchKind, BenchOutcome, BenchStage, CommandBenchRequest, FinishReason, ProgressUpdate,
+    RunSummary, RunnerEvent, StressRequest, TargetLoss,
 };
-use crate::load::LoadStats;
-use crate::load::cpu::{default_cpu_percent, workers_for_percent};
-use crate::load::http::{HttpParams, validate_url};
-use crate::monitor::{ProcessInfo, ProcessKey, TreeSnapshot};
-use crate::report::ReportStatus;
-use crate::runner::{
-    BenchKind, BenchOutcome, BenchStage, CommandBenchRequest, FinishReason, LoadSpec,
-    ProgressUpdate, RunSummary, RunnerEvent, StressRequest, TargetLoss,
-};
-
-const MAX_FIELD_LEN: usize = 12;
-const MAX_URL_LEN: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
@@ -36,82 +24,6 @@ pub enum InputMode {
 pub enum Screen {
     Monitor,
     Bench,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BenchField {
-    Command,
-    Runs,
-    TimeoutSecs,
-}
-
-impl BenchField {
-    fn next(self) -> Self {
-        match self {
-            Self::Command => Self::Runs,
-            Self::Runs => Self::TimeoutSecs,
-            Self::TimeoutSecs => Self::Command,
-        }
-    }
-
-    fn previous(self) -> Self {
-        match self {
-            Self::Command => Self::TimeoutSecs,
-            Self::Runs => Self::Command,
-            Self::TimeoutSecs => Self::Runs,
-        }
-    }
-
-    fn max_len(self) -> usize {
-        match self {
-            Self::Command => MAX_COMMAND_LEN,
-            Self::Runs | Self::TimeoutSecs => MAX_FIELD_LEN,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParamField {
-    CpuPercent,
-    RamGb,
-    Url,
-    Rps,
-    Concurrency,
-    TimeoutSecs,
-    DurationSecs,
-}
-
-impl ParamField {
-    fn next(self) -> Self {
-        match self {
-            Self::CpuPercent => Self::RamGb,
-            Self::RamGb => Self::Url,
-            Self::Url => Self::Rps,
-            Self::Rps => Self::Concurrency,
-            Self::Concurrency => Self::TimeoutSecs,
-            Self::TimeoutSecs => Self::DurationSecs,
-            Self::DurationSecs => Self::CpuPercent,
-        }
-    }
-
-    fn previous(self) -> Self {
-        match self {
-            Self::CpuPercent => Self::DurationSecs,
-            Self::RamGb => Self::CpuPercent,
-            Self::Url => Self::RamGb,
-            Self::Rps => Self::Url,
-            Self::Concurrency => Self::Rps,
-            Self::TimeoutSecs => Self::Concurrency,
-            Self::DurationSecs => Self::TimeoutSecs,
-        }
-    }
-
-    fn max_len(self) -> usize {
-        match self {
-            Self::Url => MAX_URL_LEN,
-            _ => MAX_FIELD_LEN,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +72,7 @@ pub struct RunOutcome {
 }
 
 pub struct App {
+    pub controller: Controller,
     pub query: String,
     pub input_mode: InputMode,
     pub screen: Screen,
@@ -167,19 +80,7 @@ pub struct App {
     pub selected: Option<ProcessKey>,
     pub selected_name: Option<String>,
     pub should_quit: bool,
-    pub cpu_count: usize,
-    pub cpu_field: String,
-    pub ram_field: String,
-    pub url_field: String,
-    pub rps_field: String,
-    pub concurrency_field: String,
-    pub timeout_field: String,
-    pub duration_field: String,
     pub param_field: ParamField,
-    pub bench_command_field: String,
-    pub bench_runs_field: String,
-    pub bench_timeout_field: String,
-    pub bench_with_load: bool,
     pub bench_field: BenchField,
     pub status: Option<String>,
     pub run: Option<RunState>,
@@ -190,10 +91,10 @@ pub struct App {
 
 impl App {
     pub fn new(cpu_count: usize) -> Self {
-        let cpu_count = cpu_count.max(1);
         let mut list_state = ListState::default();
         list_state.select(Some(0));
         Self {
+            controller: Controller::new(cpu_count),
             query: String::new(),
             input_mode: InputMode::Normal,
             screen: Screen::Monitor,
@@ -201,19 +102,7 @@ impl App {
             selected: None,
             selected_name: None,
             should_quit: false,
-            cpu_count,
-            cpu_field: format!("{:.1}", default_cpu_percent(cpu_count)),
-            ram_field: DEFAULT_RAM_TEXT.to_string(),
-            url_field: String::new(),
-            rps_field: DEFAULT_RPS_TEXT.to_string(),
-            concurrency_field: DEFAULT_CONCURRENCY_TEXT.to_string(),
-            timeout_field: DEFAULT_TIMEOUT_TEXT.to_string(),
-            duration_field: DEFAULT_DURATION_TEXT.to_string(),
             param_field: ParamField::CpuPercent,
-            bench_command_field: String::new(),
-            bench_runs_field: DEFAULT_RUNS_TEXT.to_string(),
-            bench_timeout_field: DEFAULT_BENCH_TIMEOUT_TEXT.to_string(),
-            bench_with_load: false,
             bench_field: BenchField::Command,
             status: None,
             run: None,
@@ -341,7 +230,7 @@ impl App {
             KeyCode::Char('s') => self.start_command_bench(),
             KeyCode::Char('h') => self.start_hardware_bench(),
             KeyCode::Char('w') => {
-                self.bench_with_load = !self.bench_with_load;
+                self.controller.bench.toggle_with_load();
                 None
             }
             KeyCode::Esc => {
@@ -369,18 +258,18 @@ impl App {
                 self.bench_field = self.bench_field.previous();
             }
             KeyCode::Backspace => {
-                self.current_bench_field_mut().pop();
+                self.controller.bench.field_mut(self.bench_field).pop();
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.current_bench_field_mut().clear();
+                self.controller.bench.field_mut(self.bench_field).clear();
             }
             KeyCode::Char(character)
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT)
-                    && self.bench_field_accepts_char(character) =>
+                    && self.bench_field.accepts_char(character) =>
             {
                 let max_len = self.bench_field.max_len();
-                let field = self.current_bench_field_mut();
+                let field = self.controller.bench.field_mut(self.bench_field);
                 if field.len() < max_len {
                     field.push(character);
                 }
@@ -388,21 +277,6 @@ impl App {
             _ => {}
         }
         None
-    }
-
-    fn bench_field_accepts_char(&self, character: char) -> bool {
-        match self.bench_field {
-            BenchField::Command => !character.is_control(),
-            BenchField::Runs | BenchField::TimeoutSecs => character.is_ascii_digit(),
-        }
-    }
-
-    fn current_bench_field_mut(&mut self) -> &mut String {
-        match self.bench_field {
-            BenchField::Command => &mut self.bench_command_field,
-            BenchField::Runs => &mut self.bench_runs_field,
-            BenchField::TimeoutSecs => &mut self.bench_timeout_field,
-        }
     }
 
     fn start_command_bench(&mut self) -> Option<UiAction> {
@@ -414,56 +288,16 @@ impl App {
             self.set_status("Идёт тест нагрузок: остановите его (Esc) перед бенчмарком.");
             return None;
         }
-        let (program, args) = match parse_command_line(&self.bench_command_field) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                self.set_status(error.to_string());
-                return None;
-            }
-        };
-        let runs = match parse_runs(&self.bench_runs_field) {
-            Ok(value) => value,
+        let request = match self.controller.command_bench_request() {
+            Ok(request) => request,
             Err(message) => {
                 self.set_status(message);
                 return None;
             }
         };
-        let timeout = match parse_bench_timeout(&self.bench_timeout_field) {
-            Ok(value) => value,
-            Err(message) => {
-                self.set_status(message);
-                return None;
-            }
-        };
-        let with_load = if self.bench_with_load {
-            match self.load_spec_from_fields() {
-                Ok(spec) if spec.cpu_percent > 0.0 || spec.ram_bytes > 0 || spec.http.is_some() => {
-                    Some(spec)
-                }
-                Ok(_) => {
-                    self.set_status("С нагрузкой: задайте CPU > 0, RAM > 0 или URL в форме p.");
-                    return None;
-                }
-                Err(message) => {
-                    self.set_status(message);
-                    return None;
-                }
-            }
-        } else {
-            None
-        };
-
         self.status = Some("Запуск бенчмарка команды...".to_string());
         self.bench_outcome = None;
-        Some(UiAction::StartCommandBench(CommandBenchRequest {
-            params: CommandBenchParams {
-                program,
-                args,
-                runs,
-                timeout,
-            },
-            with_load,
-        }))
+        Some(UiAction::StartCommandBench(request))
     }
 
     fn start_hardware_bench(&mut self) -> Option<UiAction> {
@@ -478,38 +312,6 @@ impl App {
         self.status = Some("Запуск hardware bench...".to_string());
         self.bench_outcome = None;
         Some(UiAction::StartHardwareBench)
-    }
-
-    /// Builds the load specification from the stress form fields, without a
-    /// target process. Used by the command bench with the `w` toggle.
-    fn load_spec_from_fields(&self) -> Result<LoadSpec, String> {
-        let cpu_percent = parse_cpu_percent(&self.cpu_field)?;
-        let ram_bytes = parse_ram_bytes(&self.ram_field)?;
-        let url = self.url_field.trim().to_string();
-        let http = if url.is_empty() {
-            None
-        } else {
-            let rps = parse_rps(&self.rps_field)?;
-            let concurrency = parse_concurrency(&self.concurrency_field)?;
-            let timeout = parse_timeout(&self.timeout_field)?;
-            if let Err(error) = validate_url(&url) {
-                return Err(format!("URL отклонён: {error}"));
-            }
-            Some(HttpParams {
-                url,
-                rps,
-                concurrency,
-                timeout,
-            })
-        };
-        if cpu_percent > 0.0 && workers_for_percent(self.cpu_count, cpu_percent) == 0 {
-            return Err("Слишком малая нагрузка CPU: получится 0 потоков.".to_string());
-        }
-        Ok(LoadSpec {
-            cpu_percent,
-            ram_bytes,
-            http,
-        })
     }
 
     fn on_search_key(&mut self, key: KeyEvent, visible: &[&ProcessInfo]) -> Option<UiAction> {
@@ -566,18 +368,18 @@ impl App {
                 self.param_field = self.param_field.previous();
             }
             KeyCode::Backspace => {
-                self.current_field_mut().pop();
+                self.controller.stress.field_mut(self.param_field).pop();
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.current_field_mut().clear();
+                self.controller.stress.field_mut(self.param_field).clear();
             }
             KeyCode::Char(character)
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT)
-                    && self.field_accepts_char(character) =>
+                    && self.param_field.accepts_char(character) =>
             {
                 let max_len = self.param_field.max_len();
-                let field = self.current_field_mut();
+                let field = self.controller.stress.field_mut(self.param_field);
                 if field.len() < max_len {
                     field.push(character);
                 }
@@ -585,30 +387,6 @@ impl App {
             _ => {}
         }
         None
-    }
-
-    fn field_accepts_char(&self, character: char) -> bool {
-        match self.param_field {
-            ParamField::Url => !character.is_control() && !character.is_whitespace(),
-            ParamField::CpuPercent | ParamField::RamGb | ParamField::Rps => {
-                character.is_ascii_digit() || matches!(character, '.' | ',')
-            }
-            ParamField::Concurrency | ParamField::TimeoutSecs | ParamField::DurationSecs => {
-                character.is_ascii_digit()
-            }
-        }
-    }
-
-    fn current_field_mut(&mut self) -> &mut String {
-        match self.param_field {
-            ParamField::CpuPercent => &mut self.cpu_field,
-            ParamField::RamGb => &mut self.ram_field,
-            ParamField::Url => &mut self.url_field,
-            ParamField::Rps => &mut self.rps_field,
-            ParamField::Concurrency => &mut self.concurrency_field,
-            ParamField::TimeoutSecs => &mut self.timeout_field,
-            ParamField::DurationSecs => &mut self.duration_field,
-        }
     }
 
     fn build_request(&mut self) -> Option<UiAction> {
@@ -620,36 +398,16 @@ impl App {
             self.set_status("Не удалось определить имя выбранного процесса.");
             return None;
         };
-        let spec = match self.load_spec_from_fields() {
-            Ok(spec) => spec,
+        let request = match self.controller.stress_request(target, target_name) {
+            Ok(request) => request,
             Err(message) => {
                 self.set_status(message);
                 return None;
             }
         };
-        let duration = match parse_duration(&self.duration_field) {
-            Ok(value) => value,
-            Err(message) => {
-                self.set_status(message);
-                return None;
-            }
-        };
-
-        if spec.cpu_percent == 0.0 && spec.ram_bytes == 0 && spec.http.is_none() {
-            self.set_status("Задайте нагрузку: CPU > 0, RAM > 0 или URL.");
-            return None;
-        }
-
         self.status = Some("Запуск нагрузки...".to_string());
         self.outcome = None;
-        Some(UiAction::Start(StressRequest {
-            target,
-            target_name,
-            cpu_percent: spec.cpu_percent,
-            ram_bytes: spec.ram_bytes,
-            http: spec.http,
-            duration,
-        }))
+        Some(UiAction::Start(request))
     }
 
     fn set_status(&mut self, message: impl Into<String>) {
@@ -822,6 +580,8 @@ fn run_outcome(summary: &RunSummary) -> RunOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stressdeck::load::http::HttpParams;
+    use stressdeck::runner::LoadSpec;
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -939,11 +699,11 @@ mod tests {
         assert_eq!(app.param_field, ParamField::CpuPercent);
 
         app.on_key(press_ctrl('u'), &[]);
-        assert!(app.cpu_field.is_empty());
+        assert!(app.controller.stress.cpu_field.is_empty());
         app.on_key(press(KeyCode::Char('5')), &[]);
         app.on_key(press(KeyCode::Char('0')), &[]);
         app.on_key(press(KeyCode::Char('x')), &[]);
-        assert_eq!(app.cpu_field, "50");
+        assert_eq!(app.controller.stress.cpu_field, "50");
 
         app.on_key(press(KeyCode::Tab), &[]);
         assert_eq!(app.param_field, ParamField::RamGb);
@@ -959,7 +719,7 @@ mod tests {
         app.on_key(press(KeyCode::Char('/')), &[]);
         app.on_key(press(KeyCode::Char('1')), &[]);
         app.on_key(press(KeyCode::Char(' ')), &[]);
-        assert_eq!(app.url_field, "http://1");
+        assert_eq!(app.controller.stress.url_field, "http://1");
         assert_eq!(app.param_field, ParamField::Url);
 
         app.on_key(press(KeyCode::Tab), &[]);
@@ -972,7 +732,7 @@ mod tests {
         assert_eq!(app.param_field, ParamField::DurationSecs);
 
         app.on_key(press(KeyCode::Backspace), &[]);
-        assert_eq!(app.duration_field, "1");
+        assert_eq!(app.controller.stress.duration_field, "1");
         app.on_key(press(KeyCode::BackTab), &[]);
         assert_eq!(app.param_field, ParamField::TimeoutSecs);
         app.on_key(press(KeyCode::BackTab), &[]);
@@ -1016,12 +776,12 @@ mod tests {
         let items = [process(1)];
         let visible: Vec<&ProcessInfo> = items.iter().collect();
         app.on_key(press(KeyCode::Enter), &visible);
-        app.cpu_field = "0".to_string();
-        app.ram_field = "0".to_string();
-        app.url_field = "http://127.0.0.1:8080/".to_string();
-        app.rps_field = "50".to_string();
-        app.concurrency_field = "2".to_string();
-        app.timeout_field = "1".to_string();
+        app.controller.stress.cpu_field = "0".to_string();
+        app.controller.stress.ram_field = "0".to_string();
+        app.controller.stress.url_field = "http://127.0.0.1:8080/".to_string();
+        app.controller.stress.rps_field = "50".to_string();
+        app.controller.stress.concurrency_field = "2".to_string();
+        app.controller.stress.timeout_field = "1".to_string();
 
         let action = app.on_key(press(KeyCode::Char('s')), &visible);
         match action {
@@ -1049,9 +809,9 @@ mod tests {
         let items = [process(1)];
         let visible: Vec<&ProcessInfo> = items.iter().collect();
         app.on_key(press(KeyCode::Enter), &visible);
-        app.cpu_field = "0".to_string();
-        app.ram_field = "0".to_string();
-        app.url_field = "http://192.168.1.10:8080/".to_string();
+        app.controller.stress.cpu_field = "0".to_string();
+        app.controller.stress.ram_field = "0".to_string();
+        app.controller.stress.url_field = "http://192.168.1.10:8080/".to_string();
 
         assert!(app.on_key(press(KeyCode::Char('s')), &visible).is_none());
         assert!(
@@ -1067,11 +827,11 @@ mod tests {
         let items = [process(1)];
         let visible: Vec<&ProcessInfo> = items.iter().collect();
         app.on_key(press(KeyCode::Enter), &visible);
-        app.cpu_field = "0".to_string();
-        app.ram_field = "0".to_string();
-        app.url_field = "http://127.0.0.1:8080/".to_string();
+        app.controller.stress.cpu_field = "0".to_string();
+        app.controller.stress.ram_field = "0".to_string();
+        app.controller.stress.url_field = "http://127.0.0.1:8080/".to_string();
 
-        app.rps_field = "0".to_string();
+        app.controller.stress.rps_field = "0".to_string();
         assert!(app.on_key(press(KeyCode::Char('s')), &visible).is_none());
         assert!(
             app.status
@@ -1079,8 +839,8 @@ mod tests {
                 .is_some_and(|text| text.contains("RPS"))
         );
 
-        app.rps_field = "50".to_string();
-        app.concurrency_field = "0".to_string();
+        app.controller.stress.rps_field = "50".to_string();
+        app.controller.stress.concurrency_field = "0".to_string();
         assert!(app.on_key(press(KeyCode::Char('s')), &visible).is_none());
         assert!(
             app.status
@@ -1088,8 +848,8 @@ mod tests {
                 .is_some_and(|text| text.contains("Потоки"))
         );
 
-        app.concurrency_field = "2".to_string();
-        app.timeout_field = "0".to_string();
+        app.controller.stress.concurrency_field = "2".to_string();
+        app.controller.stress.timeout_field = "0".to_string();
         assert!(app.on_key(press(KeyCode::Char('s')), &visible).is_none());
         assert!(
             app.status
@@ -1112,8 +872,8 @@ mod tests {
         );
 
         app.on_key(press(KeyCode::Enter), &visible);
-        app.cpu_field = "0".to_string();
-        app.ram_field = "0".to_string();
+        app.controller.stress.cpu_field = "0".to_string();
+        app.controller.stress.ram_field = "0".to_string();
         assert!(app.on_key(press(KeyCode::Char('s')), &visible).is_none());
         assert!(
             app.status
@@ -1121,8 +881,8 @@ mod tests {
                 .is_some_and(|text| text.contains("CPU > 0"))
         );
 
-        app.cpu_field = "1".to_string();
-        app.ram_field = "0.25".to_string();
+        app.controller.stress.cpu_field = "1".to_string();
+        app.controller.stress.ram_field = "0.25".to_string();
         assert!(app.on_key(press(KeyCode::Char('s')), &visible).is_none());
         assert!(
             app.status
@@ -1183,7 +943,7 @@ mod tests {
                 pid_reused: false,
             }),
             samples: 7,
-            report: crate::report::ReportStatus::Written(std::path::PathBuf::from(
+            report: stressdeck::report::ReportStatus::Written(std::path::PathBuf::from(
                 "reports/stress-1.json",
             )),
         }));
@@ -1223,19 +983,19 @@ mod tests {
         assert_eq!(app.input_mode, InputMode::Params);
         assert_eq!(app.bench_field, BenchField::Command);
         type_text(&mut app, "ping -n 1 127.0.0.1");
-        assert_eq!(app.bench_command_field, "ping -n 1 127.0.0.1");
+        assert_eq!(app.controller.bench.command_field, "ping -n 1 127.0.0.1");
 
         app.on_key(press(KeyCode::Tab), &[]);
         assert_eq!(app.bench_field, BenchField::Runs);
         app.on_key(press_ctrl('u'), &[]);
         type_text(&mut app, "7x");
-        assert_eq!(app.bench_runs_field, "7");
+        assert_eq!(app.controller.bench.runs_field, "7");
 
         app.on_key(press(KeyCode::Tab), &[]);
         assert_eq!(app.bench_field, BenchField::TimeoutSecs);
         app.on_key(press(KeyCode::Backspace), &[]);
         type_text(&mut app, "3");
-        assert_eq!(app.bench_timeout_field, "13");
+        assert_eq!(app.controller.bench.timeout_field, "13");
 
         app.on_key(press(KeyCode::Esc), &[]);
         assert_eq!(app.input_mode, InputMode::Normal);
@@ -1256,9 +1016,9 @@ mod tests {
                 .is_some_and(|text| text.contains("Команда"))
         );
 
-        app.bench_command_field = "ping -n 1 127.0.0.1".to_string();
-        app.bench_runs_field = "3".to_string();
-        app.bench_timeout_field = "5".to_string();
+        app.controller.bench.command_field = "ping -n 1 127.0.0.1".to_string();
+        app.controller.bench.runs_field = "3".to_string();
+        app.controller.bench.timeout_field = "5".to_string();
         let action = app.on_key(press(KeyCode::Char('s')), &[]);
         match action {
             Some(UiAction::StartCommandBench(request)) => {
@@ -1273,9 +1033,9 @@ mod tests {
 
         // With the load toggle on, the stress form loads are attached.
         app.on_key(press(KeyCode::Char('w')), &[]);
-        assert!(app.bench_with_load);
-        app.cpu_field = "0".to_string();
-        app.ram_field = "0.25".to_string();
+        assert!(app.controller.bench.with_load);
+        app.controller.stress.cpu_field = "0".to_string();
+        app.controller.stress.ram_field = "0.25".to_string();
         match app.on_key(press(KeyCode::Char('s')), &[]) {
             Some(UiAction::StartCommandBench(request)) => {
                 assert_eq!(
@@ -1291,8 +1051,8 @@ mod tests {
         }
 
         // Toggle off again rejects an empty load set only when it is on.
-        app.cpu_field = "0".to_string();
-        app.ram_field = "0".to_string();
+        app.controller.stress.cpu_field = "0".to_string();
+        app.controller.stress.ram_field = "0".to_string();
         assert!(app.on_key(press(KeyCode::Char('s')), &[]).is_none());
         assert!(
             app.status
@@ -1305,25 +1065,25 @@ mod tests {
     fn bench_rejects_invalid_runs_and_timeout() {
         let mut app = App::new(8);
         app.on_key(press(KeyCode::Char('b')), &[]);
-        app.bench_command_field = "echo hi".to_string();
+        app.controller.bench.command_field = "echo hi".to_string();
 
-        app.bench_runs_field = "0".to_string();
+        app.controller.bench.runs_field = "0".to_string();
         assert!(app.on_key(press(KeyCode::Char('s')), &[]).is_none());
         assert!(
             app.status
                 .as_deref()
                 .is_some_and(|text| text.contains("Прогоны"))
         );
-        app.bench_runs_field = "5".to_string();
+        app.controller.bench.runs_field = "5".to_string();
 
-        app.bench_timeout_field = "0".to_string();
+        app.controller.bench.timeout_field = "0".to_string();
         assert!(app.on_key(press(KeyCode::Char('s')), &[]).is_none());
         assert!(
             app.status
                 .as_deref()
                 .is_some_and(|text| text.contains("Таймаут прогона"))
         );
-        app.bench_timeout_field = "10".to_string();
+        app.controller.bench.timeout_field = "10".to_string();
 
         assert!(matches!(
             app.on_key(press(KeyCode::Char('s')), &[]),
@@ -1365,7 +1125,7 @@ mod tests {
             duration: Duration::from_secs(10),
         });
         app.on_key(press(KeyCode::Char('b')), &[]);
-        app.bench_command_field = "echo hi".to_string();
+        app.controller.bench.command_field = "echo hi".to_string();
         assert!(app.on_key(press(KeyCode::Char('s')), &[]).is_none());
         assert!(app.on_key(press(KeyCode::Char('h')), &[]).is_none());
         assert!(
@@ -1383,13 +1143,15 @@ mod tests {
             app.bench.as_ref().map(|bench| bench.kind),
             Some(BenchKind::Command)
         );
-        app.apply_event(RunnerEvent::BenchProgress(crate::runner::BenchProgress {
-            kind: BenchKind::Command,
-            stage: BenchStage::CommandRun {
-                completed: 2,
-                total: 5,
+        app.apply_event(RunnerEvent::BenchProgress(
+            stressdeck::runner::BenchProgress {
+                kind: BenchKind::Command,
+                stage: BenchStage::CommandRun {
+                    completed: 2,
+                    total: 5,
+                },
             },
-        }));
+        ));
         assert_eq!(
             app.bench.as_ref().map(|bench| bench.stage),
             Some(BenchStage::CommandRun {
@@ -1399,13 +1161,13 @@ mod tests {
         );
 
         app.apply_event(RunnerEvent::BenchFinished {
-            outcome: BenchOutcome::Hardware(crate::runner::HardwareBenchResult {
+            outcome: BenchOutcome::Hardware(stressdeck::runner::HardwareBenchResult {
                 cpu_single: None,
                 cpu_multi: None,
                 disk: None,
                 stopped: true,
             }),
-            report: crate::report::ReportStatus::Written(std::path::PathBuf::from(
+            report: stressdeck::report::ReportStatus::Written(std::path::PathBuf::from(
                 "reports/hardware-bench-1.json",
             )),
         });

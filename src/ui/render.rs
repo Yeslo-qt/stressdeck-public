@@ -8,20 +8,21 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 
-use crate::bench::command::{CommandBenchResult, CommandOutcome};
-use crate::bench::cpu::CpuBenchResult;
-use crate::bench::disk::DiskPhaseResult;
-use crate::bench::{CPU_BENCH_ITERATIONS, DISK_BENCH_BYTES};
-use crate::config::{
+use crate::ui::app::{App, BenchOutcomeView, InputMode, Screen};
+use stressdeck::bench::command::{CommandBenchResult, CommandOutcome};
+use stressdeck::bench::cpu::CpuBenchResult;
+use stressdeck::bench::disk::DiskPhaseResult;
+use stressdeck::bench::{CPU_BENCH_ITERATIONS, DISK_BENCH_BYTES};
+use stressdeck::config::{
     MAX_BENCH_TIMEOUT_SECS, MAX_CONCURRENCY, MAX_DURATION_SECS, MAX_RUNS, MAX_TIMEOUT_SECS,
     parse_concurrency, parse_cpu_percent, parse_ram_bytes, parse_rps, parse_timeout,
 };
-use crate::load::cpu::workers_for_percent;
-use crate::load::{HttpStats, LoadStats};
-use crate::monitor::{OwnUsage, ProcessInfo, ProcessMonitor};
-use crate::report::ReportStatus;
-use crate::runner::BenchOutcome;
-use crate::ui::app::{App, BenchField, BenchOutcomeView, InputMode, ParamField, Screen};
+use stressdeck::controller::{BenchField, ParamField};
+use stressdeck::load::cpu::workers_for_percent;
+use stressdeck::load::{HttpStats, LoadStats};
+use stressdeck::monitor::{OwnUsage, ProcessInfo, ProcessMonitor};
+use stressdeck::report::ReportStatus;
+use stressdeck::runner::BenchOutcome;
 
 pub fn render(
     frame: &mut Frame,
@@ -256,33 +257,42 @@ fn render_mode_panel(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn param_lines(app: &App, editing: bool) -> Vec<Line<'static>> {
-    let cpu_hint = match parse_cpu_percent(&app.cpu_field) {
+    let form = &app.controller.stress;
+    let cpu_field = form.field(ParamField::CpuPercent);
+    let ram_field = form.field(ParamField::RamGb);
+    let url_field = form.field(ParamField::Url);
+    let rps_field = form.field(ParamField::Rps);
+    let concurrency_field = form.field(ParamField::Concurrency);
+    let timeout_field = form.field(ParamField::TimeoutSecs);
+    let duration_field = form.field(ParamField::DurationSecs);
+
+    let cpu_hint = match parse_cpu_percent(cpu_field) {
         Ok(percent) if percent > 0.0 => format!(
             "{} потоков (0 — выкл.)",
-            workers_for_percent(app.cpu_count, percent)
+            workers_for_percent(app.controller.cpu_count(), percent)
         ),
         Ok(_) => "выкл.".to_string(),
         Err(_) => "—".to_string(),
     };
-    let ram_hint = match parse_ram_bytes(&app.ram_field) {
+    let ram_hint = match parse_ram_bytes(ram_field) {
         Ok(0) => "выкл.".to_string(),
         Ok(bytes) => format_memory(bytes),
         Err(_) => "—".to_string(),
     };
-    let url_hint = if app.url_field.trim().is_empty() {
+    let url_hint = if url_field.trim().is_empty() {
         "выкл. (пусто)".to_string()
     } else {
         "только http:// loopback".to_string()
     };
-    let rps_hint = match parse_rps(&app.rps_field) {
+    let rps_hint = match parse_rps(rps_field) {
         Ok(value) => format!("цель {value:.1} RPS"),
         Err(_) => "—".to_string(),
     };
-    let concurrency_hint = match parse_concurrency(&app.concurrency_field) {
+    let concurrency_hint = match parse_concurrency(concurrency_field) {
         Ok(value) => format!("{value}, до {MAX_CONCURRENCY}"),
         Err(_) => "—".to_string(),
     };
-    let timeout_hint = match parse_timeout(&app.timeout_field) {
+    let timeout_hint = match parse_timeout(timeout_field) {
         Ok(timeout) => format!("{} с, до {MAX_TIMEOUT_SECS} с", timeout.as_secs()),
         Err(_) => "—".to_string(),
     };
@@ -291,49 +301,49 @@ fn param_lines(app: &App, editing: bool) -> Vec<Line<'static>> {
     vec![
         param_line(
             "CPU, % ядер: ",
-            &app.cpu_field,
+            cpu_field,
             editing && app.param_field == ParamField::CpuPercent,
             editing,
             &cpu_hint,
         ),
         param_line(
             "RAM, ГБ: ",
-            &app.ram_field,
+            ram_field,
             editing && app.param_field == ParamField::RamGb,
             editing,
             &ram_hint,
         ),
         param_line(
             "URL: ",
-            &app.url_field,
+            url_field,
             editing && app.param_field == ParamField::Url,
             editing,
             &url_hint,
         ),
         param_line(
             "RPS: ",
-            &app.rps_field,
+            rps_field,
             editing && app.param_field == ParamField::Rps,
             editing,
             &rps_hint,
         ),
         param_line(
             "Потоки: ",
-            &app.concurrency_field,
+            concurrency_field,
             editing && app.param_field == ParamField::Concurrency,
             editing,
             &concurrency_hint,
         ),
         param_line(
             "Таймаут, с: ",
-            &app.timeout_field,
+            timeout_field,
             editing && app.param_field == ParamField::TimeoutSecs,
             editing,
             &timeout_hint,
         ),
         param_line(
             "Время, с: ",
-            &app.duration_field,
+            duration_field,
             editing && app.param_field == ParamField::DurationSecs,
             editing,
             &duration_hint,
@@ -561,7 +571,11 @@ fn render_bench_form(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let editing = app.input_mode == InputMode::Params;
-    let command_hint = if app.bench_command_field.trim().is_empty() {
+    let bench = &app.controller.bench;
+    let command_field = bench.field(BenchField::Command);
+    let runs_field = bench.field(BenchField::Runs);
+    let timeout_field = bench.field(BenchField::TimeoutSecs);
+    let command_hint = if command_field.trim().is_empty() {
         "программа и аргументы, напр. ping -n 1 127.0.0.1".to_string()
     } else {
         "запуск напрямую, без shell".to_string()
@@ -571,28 +585,28 @@ fn render_bench_form(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
         param_line(
             "Команда: ",
-            &app.bench_command_field,
+            command_field,
             editing && app.bench_field == BenchField::Command,
             editing,
             &command_hint,
         ),
         param_line(
             "Прогонов K: ",
-            &app.bench_runs_field,
+            runs_field,
             editing && app.bench_field == BenchField::Runs,
             editing,
             &runs_hint,
         ),
         param_line(
             "Таймаут, с: ",
-            &app.bench_timeout_field,
+            timeout_field,
             editing && app.bench_field == BenchField::TimeoutSecs,
             editing,
             &timeout_hint,
         ),
     ];
 
-    let toggle = if app.bench_with_load {
+    let toggle = if bench.with_load {
         "вкл"
     } else {
         "выкл"
@@ -604,7 +618,7 @@ fn render_bench_form(frame: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled(
             format!("[{toggle}]"),
-            if app.bench_with_load {
+            if bench.with_load {
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD)
@@ -613,15 +627,19 @@ fn render_bench_form(frame: &mut Frame, app: &App, area: Rect) {
             },
         ),
     ]));
-    let url_shown = if app.url_field.trim().is_empty() {
+    let stress = &app.controller.stress;
+    let url_field = stress.field(ParamField::Url);
+    let url_shown = if url_field.trim().is_empty() {
         "пусто"
     } else {
-        app.url_field.as_str()
+        url_field
     };
     lines.push(Line::from(Span::styled(
         format!(
             "  из формы p: CPU [{}] %, RAM [{}] ГБ, URL [{}]",
-            app.cpu_field, app.ram_field, url_shown
+            stress.field(ParamField::CpuPercent),
+            stress.field(ParamField::RamGb),
+            url_shown
         ),
         Style::default().fg(Color::DarkGray),
     )));
@@ -915,7 +933,7 @@ pub fn format_memory(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::load::{CpuStats, MemoryStats};
+    use stressdeck::load::{CpuStats, MemoryStats};
 
     #[test]
     fn format_memory_uses_binary_units() {
@@ -937,7 +955,7 @@ mod tests {
     #[test]
     fn process_detail_lines_contain_metrics() {
         let info = ProcessInfo {
-            key: crate::monitor::ProcessKey {
+            key: stressdeck::monitor::ProcessKey {
                 pid: 42,
                 start_time: 1_700_000_000,
             },
@@ -958,7 +976,7 @@ mod tests {
     #[test]
     fn process_detail_lines_show_dash_without_parent() {
         let info = ProcessInfo {
-            key: crate::monitor::ProcessKey {
+            key: stressdeck::monitor::ProcessKey {
                 pid: 1,
                 start_time: 1,
             },
@@ -1011,7 +1029,7 @@ mod tests {
             status_errors: 1,
             status_counts: vec![(503, 1)],
             error_ratio: 0.03,
-            latency: Some(crate::load::LatencyStats {
+            latency: Some(stressdeck::load::LatencyStats {
                 p50_us: 800,
                 p95_us: 1_500,
                 p99_us: 2_000,
@@ -1048,10 +1066,10 @@ mod tests {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
-        use crate::config::Config;
-        use crate::load::LatencyStats;
-        use crate::monitor::{ProcessMonitor, TreeSnapshot};
-        use crate::runner::{ProgressUpdate, RunnerEvent};
+        use stressdeck::config::Config;
+        use stressdeck::load::LatencyStats;
+        use stressdeck::monitor::{ProcessMonitor, TreeSnapshot};
+        use stressdeck::runner::{ProgressUpdate, RunnerEvent};
 
         let http = HttpStats {
             running: true,
@@ -1128,8 +1146,8 @@ mod tests {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
-        use crate::config::Config;
-        use crate::monitor::ProcessMonitor;
+        use stressdeck::config::Config;
+        use stressdeck::monitor::ProcessMonitor;
 
         let monitor = ProcessMonitor::new(Config::default().refresh_interval);
         let mut terminal =
@@ -1157,7 +1175,7 @@ mod tests {
     fn bench_form_renders_benchmark_fields_and_toggle() {
         let mut app = App::new(8);
         app.screen = Screen::Bench;
-        app.bench_command_field = "ping -n 1 127.0.0.1".to_string();
+        app.controller.bench.command_field = "ping -n 1 127.0.0.1".to_string();
 
         let text = bench_text(&mut app, 120, 30);
         for expected in [
@@ -1175,16 +1193,16 @@ mod tests {
             assert!(text.contains(expected), "в TUI нет «{expected}»: {text}");
         }
 
-        app.bench_with_load = true;
+        app.controller.bench.with_load = true;
         let text = bench_text(&mut app, 120, 30);
         assert!(text.contains("[вкл]"), "{text}");
     }
 
     #[test]
     fn bench_command_outcome_renders_stats_and_exit_codes() {
-        use crate::bench::command::{CommandBenchResult, CommandOutcome, CommandRunResult};
-        use crate::bench::time_stats;
-        use crate::runner::{BenchKind, BenchOutcome};
+        use stressdeck::bench::command::{CommandBenchResult, CommandOutcome, CommandRunResult};
+        use stressdeck::bench::time_stats;
+        use stressdeck::runner::{BenchKind, BenchOutcome};
 
         let durations: Vec<Duration> = [100, 120, 140, 160, 180]
             .into_iter()
@@ -1239,9 +1257,9 @@ mod tests {
 
     #[test]
     fn bench_hardware_outcome_renders_cpu_and_disk_scores() {
-        use crate::bench::cpu::CpuBenchResult;
-        use crate::bench::disk::{DiskBenchResult, DiskPhaseResult};
-        use crate::runner::{BenchKind, BenchOutcome, HardwareBenchResult};
+        use stressdeck::bench::cpu::CpuBenchResult;
+        use stressdeck::bench::disk::{DiskBenchResult, DiskPhaseResult};
+        use stressdeck::runner::{BenchKind, BenchOutcome, HardwareBenchResult};
 
         let result = HardwareBenchResult {
             cpu_single: Some(CpuBenchResult {
@@ -1296,13 +1314,13 @@ mod tests {
 
     #[test]
     fn monitor_screen_shows_running_benchmark_line() {
-        use crate::runner::{BenchKind, BenchProgress, RunnerEvent};
+        use stressdeck::runner::{BenchKind, BenchProgress, RunnerEvent};
 
         let mut app = App::new(4);
         app.apply_event(RunnerEvent::BenchStarted(BenchKind::Hardware));
         app.apply_event(RunnerEvent::BenchProgress(BenchProgress {
             kind: BenchKind::Hardware,
-            stage: crate::runner::BenchStage::DiskWrite,
+            stage: stressdeck::runner::BenchStage::DiskWrite,
         }));
         let text = bench_text(&mut app, 130, 34);
         assert!(text.contains("Идёт Hardware bench: запись диска"), "{text}");
