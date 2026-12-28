@@ -318,7 +318,13 @@ mod tests {
                 assert!(multi.score > 0.0);
                 let disk = result.disk.expect("диск должен быть");
                 assert!(!disk.stopped);
-                assert!(disk.warnings.is_empty(), "{:?}", disk.warnings);
+                assert!(
+                    disk.warnings
+                        .iter()
+                        .all(|warning| warning.contains("O_DIRECT")),
+                    "{:?}",
+                    disk.warnings
+                );
                 let write = disk.write.expect("запись должна быть");
                 let read = disk.read.expect("чтение должно быть");
                 assert_eq!(write.bytes, DISK_BENCH_BYTES);
@@ -328,8 +334,7 @@ mod tests {
             }
             other => panic!("ожидался результат Hardware, получено {other:?}"),
         }
-        let temp =
-            std::env::temp_dir().join(format!("stressdeck-disk-bench-{}.tmp", std::process::id()));
+        let temp = crate::bench::disk::default_disk_bench_path();
         assert!(
             !temp.exists(),
             "временный файл {} должен быть удалён",

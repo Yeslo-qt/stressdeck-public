@@ -936,8 +936,7 @@ mod tests {
             }
             other => panic!("ожидался результат Hardware, получено {other:?}"),
         }
-        let temp =
-            std::env::temp_dir().join(format!("stressdeck-disk-bench-{}.tmp", std::process::id()));
+        let temp = crate::bench::disk::default_disk_bench_path();
         assert!(!temp.exists(), "временный файл не должен оставаться");
     }
 

@@ -3,8 +3,9 @@
 //!
 //! On Windows the file is opened with `FILE_FLAG_NO_BUFFERING` and all
 //! buffers and chunk sizes are sector-aligned, so the OS cache is bypassed.
-//! On other platforms the writes are flushed with `fsync`/`sync_all` (a safe
-//! approximation without `unsafe`).
+//! On Linux the file is opened with `O_DIRECT` and an aligned buffer is used
+//! for both writing and reading. If `O_DIRECT` is unavailable (for example on
+//! `tmpfs`), the benchmark falls back to buffered I/O and reports a warning.
 //!
 //! The temporary file is guarded by RAII: it is removed after the bench and
 //! after cancellation (`Esc`), and a stale file from a previous run is
@@ -133,14 +134,30 @@ fn score(bytes: u64, elapsed: Duration) -> f64 {
     bytes as f64 / (1024.0 * 1024.0) / secs
 }
 
-/// Runs the disk benchmark on the default temporary directory with the
-/// standard fixed size, notifying `report` when each phase starts.
+/// Default path of the disk benchmark temporary file. On Linux and other
+/// non-Windows systems it is placed in the current working directory instead
+/// of `/tmp` (which is often a memory-backed `tmpfs`).
+pub(crate) fn default_disk_bench_path() -> PathBuf {
+    let file_name = format!("stressdeck-disk-bench-{}.tmp", std::process::id());
+    #[cfg(windows)]
+    {
+        std::env::temp_dir().join(file_name)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(file_name)
+    }
+}
+
+/// Runs the disk benchmark on the default path with the standard fixed size,
+/// notifying `report` when each phase starts.
 pub fn run_disk_bench_with(
     stop: &Arc<AtomicBool>,
     report: &DiskStageReporter<'_>,
 ) -> DiskBenchResult {
-    let path =
-        std::env::temp_dir().join(format!("stressdeck-disk-bench-{}.tmp", std::process::id()));
+    let path = default_disk_bench_path();
     run_disk_bench_at(&path, DISK_BENCH_BYTES, stop, report)
 }
 
@@ -178,12 +195,19 @@ fn run_disk_bench_at(
 
     let mut guard = TempFileGuard::new(path.to_path_buf());
     let progress = Arc::new(AtomicU64::new(0));
+    let direct_io = match windows_impl::probe_direct_io(path) {
+        Ok(()) => true,
+        Err(warning) => {
+            warnings.push(warning);
+            false
+        }
+    };
 
     let write_result = if stop.load(Ordering::Relaxed) {
         None
     } else {
         report(DiskStage::Write);
-        match write_phase(path, total_bytes, stop, &progress) {
+        match write_phase(path, total_bytes, stop, &progress, direct_io) {
             Ok(phase) => Some(phase),
             Err(message) => {
                 warnings.push(format!("фаза записи: {message}"));
@@ -195,7 +219,7 @@ fn run_disk_bench_at(
         None
     } else {
         report(DiskStage::Read);
-        match read_phase(path, total_bytes, stop, &progress) {
+        match read_phase(path, total_bytes, stop, &progress, direct_io) {
             Ok(phase) => Some(phase),
             Err(message) => {
                 warnings.push(format!("фаза чтения: {message}"));
@@ -230,12 +254,19 @@ fn write_phase(
     total_bytes: u64,
     stop: &Arc<AtomicBool>,
     progress: &Arc<AtomicU64>,
+    direct_io: bool,
 ) -> Result<PhaseOutcome, String> {
     progress.store(0, Ordering::Relaxed);
     let buffer = AlignedBuffer::new(CHUNK_SIZE as usize, 0xA5);
     let started = Instant::now();
-    let (bytes, interrupted) =
-        windows_impl::write_file(path, buffer.as_slice(), total_bytes, stop, progress)?;
+    let (bytes, interrupted) = windows_impl::write_file(
+        path,
+        buffer.as_slice(),
+        total_bytes,
+        stop,
+        progress,
+        direct_io,
+    )?;
     let elapsed = started.elapsed();
     Ok(PhaseOutcome {
         result: DiskPhaseResult {
@@ -252,12 +283,19 @@ fn read_phase(
     total_bytes: u64,
     stop: &Arc<AtomicBool>,
     progress: &Arc<AtomicU64>,
+    direct_io: bool,
 ) -> Result<PhaseOutcome, String> {
     progress.store(0, Ordering::Relaxed);
     let mut buffer = AlignedBuffer::new(CHUNK_SIZE as usize, 0);
     let started = Instant::now();
-    let (bytes, interrupted) =
-        windows_impl::read_file(path, buffer.as_mut_slice(), total_bytes, stop, progress)?;
+    let (bytes, interrupted) = windows_impl::read_file(
+        path,
+        buffer.as_mut_slice(),
+        total_bytes,
+        stop,
+        progress,
+        direct_io,
+    )?;
     let elapsed = started.elapsed();
     Ok(PhaseOutcome {
         result: DiskPhaseResult {
@@ -286,6 +324,12 @@ mod windows_impl {
 
     /// Sector alignment used for buffers, chunk sizes and file offsets.
     pub const SECTOR_SIZE: usize = 4096;
+
+    /// Windows always opens the file with `FILE_FLAG_NO_BUFFERING`, so no
+    /// additional probe is needed.
+    pub fn probe_direct_io(_path: &Path) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Closes the handle exactly once, including on error paths.
     struct FileHandle(HANDLE);
@@ -349,6 +393,7 @@ mod windows_impl {
         total_bytes: u64,
         stop: &Arc<AtomicBool>,
         progress: &Arc<AtomicU64>,
+        _direct_io: bool,
     ) -> Result<(u64, bool), String> {
         let handle = open(path, GENERIC_WRITE, CREATE_ALWAYS)?;
         let mut written_total = 0_u64;
@@ -402,6 +447,7 @@ mod windows_impl {
         total_bytes: u64,
         stop: &Arc<AtomicBool>,
         progress: &Arc<AtomicU64>,
+        _direct_io: bool,
     ) -> Result<(u64, bool), String> {
         let handle = open(path, GENERIC_READ, OPEN_EXISTING)?;
         let mut read_total = 0_u64;
@@ -443,15 +489,104 @@ mod windows_impl {
 
 #[cfg(not(windows))]
 mod windows_impl {
-    use std::fs::File;
-    use std::io::{Read, Write};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read, Write};
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    /// Alignment used by the shared chunk-size validation; the safe std
-    /// path does not require the buffer to be aligned.
+    #[cfg(target_os = "linux")]
+    use std::ffi::CString;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    /// Alignment used for buffers, chunk sizes and file offsets.
     pub const SECTOR_SIZE: usize = 4096;
+
+    #[cfg(target_os = "linux")]
+    fn is_tmpfs(dir: &Path) -> bool {
+        let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated string, `stat` is a
+        // valid, properly aligned out-parameter initialized with zeroes, and
+        // `statfs` only writes into it. The return value is checked.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: both pointers are valid for the duration of the call.
+        let result = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+        result == 0 && stat.f_type == libc::TMPFS_MAGIC
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_direct_unsupported(error: &io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(code) if code == libc::EINVAL || code == libc::EOPNOTSUPP
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn probe_direct_io(path: &Path) -> Result<(), String> {
+        let dir = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if is_tmpfs(dir) {
+            return Err(
+                "O_DIRECT недоступен: файл на tmpfs, чтение и запись пойдут через кэш ОС"
+                    .to_string(),
+            );
+        }
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_DIRECT);
+        match options.open(path) {
+            Ok(file) => {
+                drop(file);
+                Ok(())
+            }
+            Err(error) if is_direct_unsupported(&error) => Err(format!(
+                "O_DIRECT не поддерживается файловой системой ({error}), чтение и запись пойдут через кэш ОС"
+            )),
+            // Other errors (permissions, missing directory) will be reported
+            // by the actual write/read phase.
+            Err(_) => Ok(()),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn probe_direct_io(_path: &Path) -> Result<(), String> {
+        Err("O_DIRECT недоступен на этой ОС, чтение и запись пойдут через кэш ОС".to_string())
+    }
+
+    fn open_for_write(path: &Path, direct_io: bool) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(target_os = "linux")]
+        if direct_io {
+            options.custom_flags(libc::O_DIRECT);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = direct_io;
+        options.open(path)
+    }
+
+    fn open_for_read(path: &Path, direct_io: bool) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "linux")]
+        if direct_io {
+            options.custom_flags(libc::O_DIRECT);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = direct_io;
+        options.open(path)
+    }
 
     pub fn write_file(
         path: &Path,
@@ -459,9 +594,10 @@ mod windows_impl {
         total_bytes: u64,
         stop: &Arc<AtomicBool>,
         progress: &Arc<AtomicU64>,
+        direct_io: bool,
     ) -> Result<(u64, bool), String> {
-        let mut file =
-            File::create(path).map_err(|error| format!("не удалось создать файл: {error}"))?;
+        let mut file = open_for_write(path, direct_io)
+            .map_err(|error| format!("не удалось создать файл: {error}"))?;
         let mut written_total = 0_u64;
         while written_total < total_bytes {
             if stop.load(Ordering::Relaxed) {
@@ -484,9 +620,10 @@ mod windows_impl {
         total_bytes: u64,
         stop: &Arc<AtomicBool>,
         progress: &Arc<AtomicU64>,
+        direct_io: bool,
     ) -> Result<(u64, bool), String> {
-        let mut file =
-            File::open(path).map_err(|error| format!("не удалось открыть файл: {error}"))?;
+        let mut file = open_for_read(path, direct_io)
+            .map_err(|error| format!("не удалось открыть файл: {error}"))?;
         let mut read_total = 0_u64;
         while read_total < total_bytes {
             if stop.load(Ordering::Relaxed) {
@@ -497,6 +634,7 @@ mod windows_impl {
                 match file.read(&mut buffer[read_now..]) {
                     Ok(0) => return Err("файл закончился раньше ожидаемого".to_string()),
                     Ok(count) => read_now += count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(format!("не удалось прочитать: {error}")),
                 }
             }
@@ -515,7 +653,23 @@ mod tests {
     use super::*;
 
     fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("stressdeck-test-{name}-{}.tmp", std::process::id()))
+        let default = default_disk_bench_path();
+        let dir = default
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        dir.join(format!("stressdeck-test-{name}-{}.tmp", std::process::id()))
+    }
+
+    fn assert_only_direct_warnings(result: &DiskBenchResult) {
+        assert!(
+            result
+                .warnings
+                .iter()
+                .all(|warning| warning.contains("O_DIRECT")),
+            "{:?}",
+            result.warnings
+        );
     }
 
     #[test]
@@ -550,7 +704,7 @@ mod tests {
         let stages = stages.lock().map(|guard| guard.clone()).unwrap_or_default();
 
         assert!(!result.stopped);
-        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_only_direct_warnings(&result);
         assert_eq!(stages, vec![DiskStage::Write, DiskStage::Read]);
         let write = result.write.expect("фаза записи должна завершиться");
         let read = result.read.expect("фаза чтения должна завершиться");
@@ -618,7 +772,7 @@ mod tests {
         assert!(!result.stopped);
         assert!(result.write.is_some());
         assert!(!path.exists());
-        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_only_direct_warnings(&result);
     }
 
     #[test]
@@ -642,5 +796,45 @@ mod tests {
     #[test]
     fn standard_disk_size_is_a_multiple_of_chunk() {
         assert!(DISK_BENCH_BYTES.is_multiple_of(CHUNK_SIZE));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn default_disk_bench_path_is_not_in_temp_dir() {
+        let path = default_disk_bench_path();
+        assert!(
+            !path.starts_with(std::env::temp_dir()),
+            "путь по умолчанию {} не должен быть в {}",
+            path.display(),
+            std::env::temp_dir().display()
+        );
+        if let Ok(cwd) = std::env::current_dir() {
+            assert_eq!(path.parent(), Some(cwd.as_path()));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmpfs_path_warns_about_direct_io_and_falls_back_to_buffered() {
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() {
+            return;
+        }
+        let path = shm.join(format!("stressdeck-test-tmpfs-{}.tmp", std::process::id()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let result = run_disk_bench_at(&path, CHUNK_SIZE, &stop, &|_| {});
+
+        assert!(!result.stopped);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("O_DIRECT") && warning.contains("tmpfs")),
+            "{:?}",
+            result.warnings
+        );
+        assert!(result.write.is_some());
+        assert!(result.read.is_some());
+        assert!(!path.exists());
     }
 }

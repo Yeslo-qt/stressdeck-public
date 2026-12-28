@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, Pid, ProcessesToUpdate, System};
+use sysinfo::{
+    MINIMUM_CPU_UPDATE_INTERVAL, Pid, ProcessStatus, ProcessesToUpdate, System, ThreadKind,
+};
 
 /// Identifies a process across refreshes: PID alone is not enough because
 /// Windows reuses PIDs, so `start_time` is checked as well.
@@ -35,6 +37,32 @@ impl ProcessInfo {
         }
         self.key.pid.to_string().starts_with(&query)
     }
+}
+
+struct ProcessSample {
+    info: ProcessInfo,
+    status: ProcessStatus,
+    thread_kind: Option<ThreadKind>,
+}
+
+/// On Linux `sysinfo` lists threads as separate processes with their own
+/// PIDs, and keeps zombies until the parent reaps them. Neither is a live
+/// process for the monitor: threads would inflate process counts and multiply
+/// memory, while a zombie target must count as finished.
+fn is_tracked_process(status: ProcessStatus, thread_kind: Option<ThreadKind>) -> bool {
+    thread_kind.is_none() && !matches!(status, ProcessStatus::Zombie | ProcessStatus::Dead)
+}
+
+fn tracked_processes(
+    samples: impl IntoIterator<Item = ProcessSample>,
+) -> HashMap<u32, ProcessInfo> {
+    let mut processes = HashMap::new();
+    for sample in samples {
+        if is_tracked_process(sample.status, sample.thread_kind) {
+            processes.insert(sample.info.key.pid, sample.info);
+        }
+    }
+    processes
 }
 
 /// CPU and RAM used by stressdeck itself, shown separately from the target.
@@ -100,22 +128,25 @@ impl ProcessMonitor {
 
     fn rebuild_snapshot(&mut self) {
         let cpu_count = self.cpu_count as f32;
-        let mut processes = HashMap::new();
-
-        for (pid, process) in self.system.processes() {
-            let pid = pid.as_u32();
-            let info = ProcessInfo {
-                key: ProcessKey {
-                    pid,
-                    start_time: process.start_time(),
+        let samples = self
+            .system
+            .processes()
+            .iter()
+            .map(|(pid, process)| ProcessSample {
+                info: ProcessInfo {
+                    key: ProcessKey {
+                        pid: pid.as_u32(),
+                        start_time: process.start_time(),
+                    },
+                    parent: process.parent().map(Pid::as_u32),
+                    name: process.name().to_string_lossy().into_owned(),
+                    cpu_percent: (process.cpu_usage() / cpu_count).clamp(0.0, 100.0),
+                    memory_bytes: process.memory(),
                 },
-                parent: process.parent().map(Pid::as_u32),
-                name: process.name().to_string_lossy().into_owned(),
-                cpu_percent: (process.cpu_usage() / cpu_count).clamp(0.0, 100.0),
-                memory_bytes: process.memory(),
-            };
-            processes.insert(pid, info);
-        }
+                status: process.status(),
+                thread_kind: process.thread_kind(),
+            });
+        let processes = tracked_processes(samples);
 
         self.own_usage = processes
             .get(&self.own_pid.as_u32())
@@ -351,6 +382,107 @@ mod tests {
                     start_time: 1,
                 })
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn threads_are_not_counted_and_do_not_multiply_memory() {
+        let mut samples = vec![ProcessSample {
+            info: info_with(1, None, "target", 10, 25.0, 10_000),
+            status: ProcessStatus::Run,
+            thread_kind: None,
+        }];
+        for index in 0..8_u32 {
+            samples.push(ProcessSample {
+                info: info_with(
+                    100 + index,
+                    Some(1),
+                    "target",
+                    20 + u64::from(index),
+                    250.0,
+                    10_000,
+                ),
+                status: ProcessStatus::Run,
+                thread_kind: Some(ThreadKind::Userland),
+            });
+        }
+        let monitor = monitor_with(tracked_processes(samples));
+        let root = ProcessKey {
+            pid: 1,
+            start_time: 10,
+        };
+
+        let Some(tree) = monitor.tree_snapshot(&root) else {
+            panic!("дерево цели должно найтись");
+        };
+        assert_eq!(tree.process_count, 1);
+        assert_eq!(tree.memory_bytes, 10_000);
+        assert!((tree.cpu_percent - 25.0).abs() < 1e-4);
+        assert_eq!(monitor.filtered("").len(), 1);
+    }
+
+    #[test]
+    fn zombie_and_dead_processes_are_not_tracked() {
+        for status in [ProcessStatus::Zombie, ProcessStatus::Dead] {
+            let samples = vec![
+                ProcessSample {
+                    info: info_with(1, None, "target", 10, 5.0, 100),
+                    status,
+                    thread_kind: None,
+                },
+                ProcessSample {
+                    info: info_with(2, None, "live", 11, 5.0, 200),
+                    status: ProcessStatus::Sleep,
+                    thread_kind: None,
+                },
+            ];
+            let monitor = monitor_with(tracked_processes(samples));
+            assert!(
+                monitor
+                    .tree_snapshot(&ProcessKey {
+                        pid: 1,
+                        start_time: 10,
+                    })
+                    .is_none()
+            );
+            assert!(
+                monitor
+                    .tree_snapshot(&ProcessKey {
+                        pid: 2,
+                        start_time: 11,
+                    })
+                    .is_some()
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_threads_are_not_listed_as_processes() {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(9));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+            }));
+        }
+
+        let monitor = ProcessMonitor::new(Duration::from_millis(200));
+        let own_pid = std::process::id();
+        let own_entries = monitor
+            .filtered("")
+            .into_iter()
+            .filter(|info| info.key.pid == own_pid)
+            .count();
+
+        barrier.wait();
+        for handle in handles {
+            let _ = handle.join();
+        }
+        assert_eq!(
+            own_entries, 1,
+            "потоки не должны попадать в список процессов"
         );
     }
 }
